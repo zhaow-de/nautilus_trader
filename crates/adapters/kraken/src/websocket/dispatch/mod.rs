@@ -20,7 +20,10 @@
 //!
 //! 1. The execution client registers an [`OrderIdentity`] in [`WsDispatchState`]
 //!    when it submits an order. The Spot client also restores one at connect
-//!    for each active order it submitted that the cache holds.
+//!    for each active order it submitted that the cache holds, and, once
+//!    startup reconciliation ends, for each open order reconciliation
+//!    imported, unless its Kraken type is a trailing stop or the adapter
+//!    already keeps its terms from its `pending_new` frame or a snapshot entry.
 //! 2. WebSocket execution messages are routed through the per-product dispatch
 //!    functions in [`futures`] and [`spot`]. For tracked orders the dispatch
 //!    builds typed [`OrderEventAny`] events and emits them directly via
@@ -30,8 +33,9 @@
 //!
 //! The dispatch state lives in an `Arc<WsDispatchState>` shared between the
 //! main client thread (which registers identities at submission and, on Spot,
-//! restores them at connect) and the spawned WebSocket consumer task.
-//! `DashMap`/`DashSet` provide lock-free concurrent access.
+//! restores them at connect and after startup reconciliation) and the spawned
+//! WebSocket consumer task. `DashMap`/`DashSet` provide lock-free concurrent
+//! access.
 
 pub mod futures;
 pub mod spot;
@@ -53,7 +57,7 @@ use nautilus_core::{AtomicMap, UUID4, UnixNanos};
 use nautilus_live::ExecutionEventEmitter;
 use nautilus_model::{
     enums::{OrderSide, OrderType},
-    events::{OrderAccepted, OrderEventAny, OrderFilled},
+    events::{OrderAccepted, OrderEventAny, OrderFilled, OrderUpdated},
     identifiers::{
         AccountId, ClientOrderId, InstrumentId, StrategyId, TradeId, TraderId, VenueOrderId,
     },
@@ -64,6 +68,8 @@ use nautilus_model::{
 use parking_lot::Mutex;
 use rust_decimal::Decimal;
 use spot::SpotOrderShape;
+
+use crate::common::enums::KrakenOrderType;
 
 const DEDUP_CAPACITY: usize = 10_000;
 
@@ -117,8 +123,9 @@ impl DeltaSnapshot {
     }
 }
 
-/// Identity metadata of an order submitted through this client, captured at
-/// submission or, on Spot, restored from the cache at connect.
+/// Identity metadata of an order this client tracks, captured at submission
+/// or, on Spot, taken from the cached order when the client restores it at
+/// connect or tracks it after startup reconciliation imports it.
 ///
 /// Stored in [`WsDispatchState::order_identities`] keyed by the full Nautilus
 /// [`ClientOrderId`]. The dispatch functions use the identity to build typed
@@ -132,9 +139,10 @@ pub struct OrderIdentity {
     pub instrument_id: InstrumentId,
     /// Order side.
     pub order_side: OrderSide,
-    /// Order type.
+    /// Order type, which reads the trigger of a frame that omits `order_type`.
     pub order_type: OrderType,
-    /// Order quantity. Used to detect terminal fills.
+    /// Order quantity, which detects terminal fills and stands in for a frame that omits
+    /// `order_qty`.
     pub quantity: Quantity,
 }
 
@@ -198,14 +206,78 @@ impl StartupReadState {
     }
 }
 
+/// The notice that confirmed a WebSocket amend first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AmendNotice {
+    Response,
+    Frame,
+}
+
+/// The terms a WebSocket amend states.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct AmendTerms {
+    pub(crate) quantity: bool,
+    pub(crate) price: bool,
+    pub(crate) trigger_price: bool,
+}
+
+impl AmendTerms {
+    fn union(self, other: Self) -> Self {
+        Self {
+            quantity: self.quantity || other.quantity,
+            price: self.price || other.price,
+            trigger_price: self.trigger_price || other.trigger_price,
+        }
+    }
+
+    /// Withholds these terms from `updated`: it states the tracked `quantity` in place of its own
+    /// and omits the price or trigger, which the engine then keeps.
+    pub(crate) fn withhold(self, updated: &mut OrderUpdated, quantity: Quantity) {
+        if self.quantity {
+            updated.quantity = quantity;
+        }
+
+        if self.price {
+            updated.price = None;
+        }
+
+        if self.trigger_price {
+            updated.trigger_price = None;
+        }
+    }
+}
+
+/// A WebSocket amend of a tracked order, with the terms it states and the notice that confirmed
+/// it, if any.
+#[derive(Clone, Copy, Debug)]
+struct WsAmend {
+    req_id: u64,
+    command_id: UUID4,
+    terms: AmendTerms,
+    notice: Option<AmendNotice>,
+}
+
+/// What a notice of an amend confirms.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AmendConfirmation {
+    /// The notice confirms the amend, caused by the command when one is known.
+    First(Option<UUID4>),
+    /// The notice confirms the amend, caused by the command, after the responses to later amends
+    /// of the order confirmed the terms, which are newer than this amend's.
+    Superseded(UUID4, AmendTerms),
+    /// The amend's other notice confirmed it already.
+    Second,
+}
+
 /// Per-client dispatch state shared between order submission and the
 /// WebSocket consumer task.
 ///
-/// Tracks which orders were submitted through this client, including active
-/// orders the Spot client restores from the cache at connect (so we can route
-/// venue events to typed [`OrderEventAny`] emissions for tracked orders, and
-/// fall back to reports for external orders), and provides cross-stream dedup
-/// for `OrderAccepted`, `OrderTriggered` and `OrderFilled` emissions.
+/// Tracks the orders submitted through this client, the active orders the Spot
+/// client restores from the cache at connect, and the open orders it tracks
+/// once startup reconciliation imports them (so we can route venue
+/// events to typed [`OrderEventAny`] emissions for tracked orders, and fall
+/// back to reports for the rest), and provides cross-stream dedup for
+/// `OrderAccepted`, `OrderTriggered` and `OrderFilled` emissions.
 #[derive(Debug)]
 pub struct WsDispatchState {
     /// Tracked orders keyed by full Nautilus [`ClientOrderId`].
@@ -234,11 +306,13 @@ pub struct WsDispatchState {
     /// it connects only while it tracks an order, and dispatches only the
     /// entries of tracked orders from that snapshot (see `execution/spot.rs`);
     /// a subscription replayed after a reconnect always asks for it. An
-    /// active order the Spot client restores with a venue order id the cache
-    /// holds is seeded with its symbol (`restore_order`). For any other open
-    /// order, until a reconnect restates it, a delta frame that omits
-    /// `symbol` is dropped at symbol resolution and its state is recovered
-    /// via REST reconciliation (`request_order_status_reports`).
+    /// order `restore_order` tracks with a venue order id is seeded with its
+    /// symbol: an active order the Spot client restores at connect, or an
+    /// open order startup reconciliation imports unless Kraken holds it as a
+    /// trailing stop. For any other open order, until a reconnect restates
+    /// it, a delta frame that omits `symbol` is dropped at symbol resolution
+    /// and its state is recovered via REST reconciliation
+    /// (`request_order_status_reports`).
     ///
     /// Steady-state eviction happens on terminal exec types
     /// (`Canceled`/`Filled`/`Expired`). Bounded by `DEDUP_CAPACITY` as a
@@ -254,21 +328,25 @@ pub struct WsDispatchState {
     /// which loses the typed `OrderAccepted` event - the symptom behind
     /// issue #4051.
     ///
-    /// Populated whenever a frame resolves a `cl_ord_id`, and for a restored
-    /// order whose venue order id the cache holds (first writer wins, keyed
-    /// by venue `order_id`). Consulted before a frame's `cl_ord_id`, so a
-    /// venue order keeps the client order ID it is bound to. Mirrors the
+    /// Populated whenever a frame resolves a `cl_ord_id` (first writer
+    /// wins, keyed by venue `order_id`), and by `restore_order` for an order
+    /// it tracks with a venue order id, which replaces a binding a frame
+    /// cached from the `cl_ord_id` Kraken first held the order under.
+    /// Consulted before a frame's `cl_ord_id`, so a venue order keeps the
+    /// client order ID it is bound to. Mirrors the
     /// `venue_client_map` used by the futures dispatch path.
     ///
     /// Eviction policy matches `order_symbol_cache`: cleared on terminal
     /// exec types and bounded by `DEDUP_CAPACITY` as a safety net.
     pub order_client_id_cache: DashMap<String, ClientOrderId>,
-    /// Venue order ID of each active order the Spot client restored with one, keyed by client
-    /// order ID, so a frame of another venue order that echoes the order's `cl_ord_id` is told
-    /// apart from the order's own. Bounded by `DEDUP_CAPACITY` as a safety net.
+    /// Venue order ID of each order `restore_order` is given with one, whether or not it tracks
+    /// the order, and of each quote-quantity order the Spot client restores at connect, keyed by
+    /// client order ID, so a frame of another venue order that echoes the order's `cl_ord_id` is
+    /// told apart from the order's own. Bounded by `DEDUP_CAPACITY` as a safety net.
     restored_venue_order_ids: DashMap<ClientOrderId, VenueOrderId>,
-    /// Client order IDs of the orders restored at the latest connect, until they leave dispatch.
-    /// Bounded by `DEDUP_CAPACITY` as a safety net.
+    /// Client order IDs of the orders `restore_order` tracked since the latest connect (restored
+    /// at connect, or tracked once startup reconciliation imported them), until they leave
+    /// dispatch. These are the restored orders. Bounded by `DEDUP_CAPACITY` as a safety net.
     restored_orders: DashSet<ClientOrderId>,
     /// Price and trigger price dispatch last sent the engine for each tracked Spot order, so an
     /// open-orders snapshot updates the engine only when it states a change. Bounded by
@@ -324,6 +402,25 @@ pub struct WsDispatchState {
     /// entries of tracked orders, so any other open order stays with startup reconciliation as on a
     /// subscription without a snapshot, while a reconnect's snapshot dispatches every entry.
     connect_snapshot: AtomicBool,
+    /// Kraken order type of a spot order, keyed by venue `order_id`.
+    ///
+    /// A Nautilus order rebuilt from a report holds a trailing stop as a fixed one, so the modify
+    /// guard and the tracking of an order recovered through reconciliation read the venue type
+    /// here. Recorded from each REST open order and each executions frame that states it (first
+    /// writer wins) and removed on the order's terminal frame. A venue order keeps its type, so a
+    /// new connection keeps the entries. Bounded by `DEDUP_CAPACITY` as a safety net.
+    venue_order_types: DashMap<String, KrakenOrderType>,
+    /// WebSocket amends of tracked orders, oldest first.
+    ///
+    /// A WebSocket amend has two notices, its response and its `amended` frame, which arrive in
+    /// either order, and the frame names no amend. The first notice emits `OrderUpdated` caused by
+    /// the amend's command and the second confirms nothing, so it cannot clear a later modify. A
+    /// frame pairs with the oldest amend it has not confirmed; with none outstanding it is a REST or
+    /// external amend and confirms on its own. Amends apply in request order, so an earlier amend's
+    /// first notice withholds the terms a later amend's response confirmed already, which are newer.
+    /// An entry ends once both notices arrive, on a failed response, at terminal cleanup, and on
+    /// reconnect or disconnect, since a notice lost with the connection never arrives.
+    ws_amends: DashMap<ClientOrderId, VecDeque<WsAmend>>,
     clearing: AtomicBool,
 }
 
@@ -357,6 +454,8 @@ impl Default for WsDispatchState {
             spot_order_shapes: Mutex::new(FifoCacheMap::new()),
             startup_read: Mutex::new(StartupReadState::default()),
             connect_snapshot: AtomicBool::new(false),
+            venue_order_types: DashMap::new(),
+            ws_amends: DashMap::new(),
             clearing: AtomicBool::new(false),
         }
     }
@@ -375,16 +474,30 @@ impl WsDispatchState {
         self.order_identities.insert(client_order_id, identity);
     }
 
-    /// Restores the dispatch context of an active cached order, so its stream
-    /// updates dispatch as a tracked order: its identity, accepted and triggered
-    /// state, filled quantity and prices, and the client order ID and symbol of
-    /// its venue order ID, which a sparse frame omits. The startup read forgets
-    /// a restored order the venue reports closed (`align_restored_orders`).
+    /// Tracks an order the engine holds that this dispatch has not registered in the session, so
+    /// its stream updates dispatch as a tracked order: an active order the client submitted that
+    /// the cache holds at connect, or an open order startup reconciliation imported.
+    ///
+    /// Seeds the order's identity, accepted and triggered state, filled quantity with the trades
+    /// behind it, so the stream's copy of one counts once, and prices. With a venue order ID it
+    /// also records that ID, so a frame of another venue order echoing the order's `cl_ord_id` is
+    /// told apart, and binds the ID to the order's client order ID and symbol, which a sparse
+    /// frame omits. The binding replaces one a frame cached from the `cl_ord_id` Kraken first held
+    /// the order under. The startup read forgets a restored order the venue reports closed
+    /// (`align_restored_orders`).
+    ///
+    /// An import is tracked while the stream dispatches, so every side table is written before
+    /// the identity makes the order visible to dispatch.
     ///
     /// Leaves an identity already registered in this session in place, and
     /// skips an order this dispatch has already filled.
     pub(crate) fn restore_order(&self, order: &OrderAny) {
         let client_order_id = order.client_order_id();
+        let venue_order_id = order.venue_order_id();
+
+        if let Some(venue_order_id) = venue_order_id {
+            self.record_restored_venue_order_id(client_order_id, venue_order_id);
+        }
 
         if self.filled_orders.contains(&client_order_id) {
             return;
@@ -403,10 +516,13 @@ impl WsDispatchState {
             self.insert_triggered(client_order_id);
         }
         self.record_filled_qty(client_order_id, order.filled_qty());
+        self.remember_trades(order.trade_ids());
         self.record_sent_prices(client_order_id, order.price(), order.trigger_price());
+        self.evict_if_full(&self.restored_orders);
+        self.restored_orders.insert(client_order_id);
 
-        if let Some(venue_order_id) = order.venue_order_id() {
-            self.cache_order_client_id(venue_order_id.as_str(), client_order_id);
+        if let Some(venue_order_id) = venue_order_id {
+            self.bind_order_client_id(venue_order_id.as_str(), client_order_id);
             self.cache_order_symbol(
                 venue_order_id.as_str(),
                 order.instrument_id().symbol.as_str(),
@@ -420,11 +536,9 @@ impl WsDispatchState {
             order_type: order.order_type(),
             quantity: order.quantity(),
         });
-        self.evict_if_full(&self.restored_orders);
-        self.restored_orders.insert(client_order_id);
     }
 
-    /// Forgets which orders an earlier connect restored.
+    /// Forgets the orders restored since an earlier connect.
     pub(crate) fn forget_restored_orders(&self) {
         self.restored_orders.clear();
     }
@@ -534,6 +648,16 @@ impl WsDispatchState {
             .or_insert(client_order_id);
     }
 
+    /// Binds a venue `order_id` to the client order ID the engine holds for it, replacing one a frame
+    /// cached from its `cl_ord_id` before the order was tracked.
+    pub(crate) fn bind_order_client_id(&self, order_id: &str, client_order_id: ClientOrderId) {
+        if !self.order_client_id_cache.contains_key(order_id) {
+            self.evict_map_if_full(&self.order_client_id_cache);
+        }
+        self.order_client_id_cache
+            .insert(order_id.to_string(), client_order_id);
+    }
+
     /// Returns the `ClientOrderId` previously cached for a venue `order_id`,
     /// if any.
     #[must_use]
@@ -547,7 +671,8 @@ impl WsDispatchState {
         self.order_client_id_cache.remove(order_id);
     }
 
-    /// Records the venue order ID of an active order the Spot client restores.
+    /// Records the venue order ID of an order the Spot client restores at connect or tracks once
+    /// startup reconciliation imported it.
     pub(crate) fn record_restored_venue_order_id(
         &self,
         client_order_id: ClientOrderId,
@@ -567,6 +692,29 @@ impl WsDispatchState {
         self.restored_venue_order_ids
             .get(cid)
             .is_some_and(|venue_order_id| venue_order_id.as_str() != order_id)
+    }
+
+    /// Records the Kraken order type of a venue `order_id` if not already present.
+    pub(crate) fn record_venue_order_type(&self, order_id: &str, order_type: KrakenOrderType) {
+        if self.venue_order_types.contains_key(order_id) {
+            return;
+        }
+        self.evict_map_if_full(&self.venue_order_types);
+        self.venue_order_types
+            .entry(order_id.to_string())
+            .or_insert(order_type);
+    }
+
+    /// Returns the Kraken order type recorded for a venue `order_id`, if any.
+    #[must_use]
+    pub(crate) fn venue_order_type(&self, order_id: &str) -> Option<KrakenOrderType> {
+        self.venue_order_types.get(order_id).map(|r| *r)
+    }
+
+    /// Removes the Kraken order type recorded for a venue `order_id`. Called when the order
+    /// reaches a terminal state on the executions stream.
+    pub(crate) fn forget_venue_order_type(&self, order_id: &str) {
+        self.venue_order_types.remove(order_id);
     }
 
     /// Atomically inserts a trade id into the dedup set.
@@ -601,6 +749,16 @@ impl WsDispatchState {
         Ok(true)
     }
 
+    fn remember_trades<'a>(&self, trade_ids: impl IntoIterator<Item = &'a TradeId>) {
+        let mut set = self.emitted_trades.lock();
+
+        for trade_id in trade_ids {
+            if !set.contains(trade_id) {
+                Self::remember_trade(&mut set, *trade_id);
+            }
+        }
+    }
+
     fn remember_trade(set: &mut IndexSet<TradeId>, trade_id: TradeId) {
         if set.len() >= DEDUP_CAPACITY {
             set.shift_remove_index(0);
@@ -619,6 +777,7 @@ impl WsDispatchState {
         self.pending_removals.remove(client_order_id);
         self.restored_orders.remove(client_order_id);
         self.sent_prices.remove(client_order_id);
+        self.ws_amends.remove(client_order_id);
     }
 
     /// Records cumulative filled quantity for a tracked order. Used by the
@@ -735,7 +894,7 @@ impl WsDispatchState {
         f(&mut self.startup_read.lock())
     }
 
-    /// Returns whether the latest connect restored the order and dispatch still tracks it.
+    /// Returns whether the order is restored and dispatch still tracks it.
     pub(crate) fn is_restored(&self, client_order_id: &ClientOrderId) -> bool {
         self.restored_orders.contains(client_order_id)
     }
@@ -774,6 +933,137 @@ impl WsDispatchState {
     pub fn update_identity_quantity(&self, client_order_id: &ClientOrderId, quantity: Quantity) {
         if let Some(mut entry) = self.order_identities.get_mut(client_order_id) {
             entry.quantity = quantity;
+        }
+    }
+
+    /// Records a WebSocket amend of an order this client tracks, stating `terms`, returning whether
+    /// it did.
+    pub(crate) fn record_ws_amend(
+        &self,
+        client_order_id: ClientOrderId,
+        req_id: u64,
+        command_id: UUID4,
+        terms: AmendTerms,
+    ) -> bool {
+        // The identity's guard keeps terminal cleanup from passing between the check and the insert
+        let Some(_identity) = self.order_identities.get(&client_order_id) else {
+            return false;
+        };
+        self.ws_amends
+            .entry(client_order_id)
+            .or_default()
+            .push_back(WsAmend {
+                req_id,
+                command_id,
+                terms,
+                notice: None,
+            });
+        true
+    }
+
+    /// Returns whether a WebSocket amend of the order that its response confirmed awaits its frame.
+    pub(crate) fn has_ws_amend_awaiting_frame(&self, client_order_id: &ClientOrderId) -> bool {
+        self.ws_amends.get(client_order_id).is_some_and(|amends| {
+            amends
+                .iter()
+                .any(|amend| amend.notice == Some(AmendNotice::Response))
+        })
+    }
+
+    /// Settles the successful response to a WebSocket amend of a tracked order.
+    pub(crate) fn confirm_ws_amend_response(
+        &self,
+        client_order_id: &ClientOrderId,
+        req_id: u64,
+    ) -> AmendConfirmation {
+        let Some(mut amends) = self.ws_amends.get_mut(client_order_id) else {
+            return AmendConfirmation::First(None);
+        };
+        let Some(index) = amends.iter().position(|amend| amend.req_id == req_id) else {
+            return AmendConfirmation::First(None);
+        };
+
+        if amends[index].notice.is_none() {
+            return Self::confirm_first(&mut amends, index, AmendNotice::Response);
+        }
+
+        amends.remove(index);
+        drop(amends);
+        self.remove_settled_ws_amends(client_order_id);
+        AmendConfirmation::Second
+    }
+
+    /// Settles an `amended` frame of a tracked order against the oldest WebSocket amend the frame
+    /// has not confirmed.
+    pub(crate) fn confirm_amended_frame(
+        &self,
+        client_order_id: &ClientOrderId,
+    ) -> AmendConfirmation {
+        let Some(mut amends) = self.ws_amends.get_mut(client_order_id) else {
+            return AmendConfirmation::First(None);
+        };
+        let Some(index) = amends
+            .iter()
+            .position(|amend| amend.notice != Some(AmendNotice::Frame))
+        else {
+            return AmendConfirmation::First(None);
+        };
+
+        if amends[index].notice.is_none() {
+            return Self::confirm_first(&mut amends, index, AmendNotice::Frame);
+        }
+
+        amends.remove(index);
+        drop(amends);
+        self.remove_settled_ws_amends(client_order_id);
+        AmendConfirmation::Second
+    }
+
+    /// Forgets a WebSocket amend that failed or was never sent, returning its command.
+    pub(crate) fn forget_ws_amend(
+        &self,
+        client_order_id: &ClientOrderId,
+        req_id: u64,
+    ) -> Option<UUID4> {
+        let mut amends = self.ws_amends.get_mut(client_order_id)?;
+        let index = amends.iter().position(|amend| amend.req_id == req_id)?;
+        let amend = amends.remove(index)?;
+        drop(amends);
+        self.remove_settled_ws_amends(client_order_id);
+        Some(amend.command_id)
+    }
+
+    /// Forgets every WebSocket amend awaiting a notice.
+    pub(crate) fn forget_ws_amends(&self) {
+        self.ws_amends.clear();
+    }
+
+    /// Removes the order's entry once no amend awaits a notice. The caller drops its guard on the
+    /// entry first, since locking the same shard twice deadlocks.
+    fn remove_settled_ws_amends(&self, client_order_id: &ClientOrderId) {
+        self.ws_amends
+            .remove_if(client_order_id, |_, amends| amends.is_empty());
+    }
+
+    /// Marks the amend at `index` confirmed by its first `notice`, superseded in the terms that
+    /// later amends' responses confirmed.
+    fn confirm_first(
+        amends: &mut VecDeque<WsAmend>,
+        index: usize,
+        notice: AmendNotice,
+    ) -> AmendConfirmation {
+        let superseded = amends
+            .iter()
+            .skip(index + 1)
+            .filter(|amend| amend.notice == Some(AmendNotice::Response))
+            .map(|amend| amend.terms)
+            .reduce(AmendTerms::union);
+        let amend = &mut amends[index];
+        amend.notice = Some(notice);
+
+        match superseded {
+            Some(terms) => AmendConfirmation::Superseded(amend.command_id, terms),
+            None => AmendConfirmation::First(Some(amend.command_id)),
         }
     }
 
@@ -1237,6 +1527,11 @@ mod tests {
             accepted.then(|| order.instrument_id().symbol.to_string()),
         );
         assert_eq!(
+            state.is_restored_at_other_venue_order(&cid, "ONEWVO-BBBBB-BBBBBB"),
+            accepted,
+            "the venue order ID the cached order holds is recorded",
+        );
+        assert_eq!(
             state.sent_prices(&cid),
             Some(SentPrices {
                 price: Some(Price::from("26599.9")),
@@ -1478,6 +1773,261 @@ mod tests {
             state.lookup_order_symbol(RESTORED_VENUE_ORDER_ID).is_some(),
             kept,
         );
+    }
+
+    /// An order restored with a venue order ID binds it to the client order ID the engine holds,
+    /// also when a frame first bound it to the `cl_ord_id` Kraken held the order under.
+    #[rstest]
+    #[case::unbound(None)]
+    #[case::bound_by_a_frame(Some("O-FRAME"))]
+    fn test_restore_order_binds_its_venue_order_id_over_a_frame_binding(
+        #[case] frame_binding: Option<&str>,
+    ) {
+        let state = WsDispatchState::new();
+        let order = cached_order(true, None);
+
+        if let Some(frame_cid) = frame_binding {
+            state.cache_order_client_id(RESTORED_VENUE_ORDER_ID, ClientOrderId::new(frame_cid));
+        }
+
+        state.restore_order(&order);
+
+        assert_eq!(
+            state.lookup_order_client_id(RESTORED_VENUE_ORDER_ID),
+            Some(order.client_order_id()),
+        );
+    }
+
+    /// Restoring an order remembers the trades of the fills the engine holds, so the stream's copy
+    /// of one is a duplicate while a new trade is not.
+    #[rstest]
+    fn test_restore_order_remembers_the_trades_of_its_fills() {
+        let state = WsDispatchState::new();
+        let order = cached_order(true, Some("0.4"));
+
+        state.restore_order(&order);
+
+        assert!(state.check_and_insert_trade(*order.trade_ids()[0]));
+        assert!(!state.check_and_insert_trade(TradeId::new("TSTRM2-AAAAA-000002")));
+    }
+
+    /// A notice of the WebSocket amend sent with `req_id`, or of the order's next `amended` frame.
+    #[derive(Clone, Copy, Debug)]
+    enum Notice {
+        Response(u64),
+        Failure(u64),
+        Frame,
+    }
+
+    /// What a notice settles, naming each command by its amend's position.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Settled {
+        First(Option<usize>),
+        Superseded(Option<usize>),
+        Second,
+        Forgotten(Option<usize>),
+    }
+
+    /// An amend that states only a quantity.
+    const QUANTITY: AmendTerms = AmendTerms {
+        quantity: true,
+        price: false,
+        trigger_price: false,
+    };
+
+    /// An amend that states only a trigger price.
+    const TRIGGER_PRICE: AmendTerms = AmendTerms {
+        quantity: false,
+        price: false,
+        trigger_price: true,
+    };
+
+    /// The first of an amend's response and frame confirms it, caused by its command, and the
+    /// second confirms nothing, and an amend's first notice is superseded when a later amend's
+    /// response confirmed first. A frame pairs with the oldest amend it has not confirmed, a failed
+    /// amend leaves the pairing, a frame with no amend outstanding confirms on its own, and no entry
+    /// outlives its amends.
+    #[rstest]
+    #[case::responses_first(
+        &[Notice::Response(1), Notice::Frame, Notice::Response(2), Notice::Frame],
+        &[Settled::First(Some(0)), Settled::Second, Settled::First(Some(1)), Settled::Second]
+    )]
+    #[case::frames_first(
+        &[Notice::Frame, Notice::Response(1), Notice::Frame, Notice::Response(2)],
+        &[Settled::First(Some(0)), Settled::Second, Settled::First(Some(1)), Settled::Second]
+    )]
+    #[case::both_responses_then_both_frames(
+        &[Notice::Response(1), Notice::Response(2), Notice::Frame, Notice::Frame],
+        &[Settled::First(Some(0)), Settled::First(Some(1)), Settled::Second, Settled::Second]
+    )]
+    #[case::both_frames_then_late_responses(
+        &[Notice::Frame, Notice::Frame, Notice::Response(2), Notice::Response(1)],
+        &[Settled::First(Some(0)), Settled::First(Some(1)), Settled::Second, Settled::Second]
+    )]
+    #[case::responses_out_of_request_order(
+        &[Notice::Frame, Notice::Response(2), Notice::Response(1), Notice::Frame],
+        &[Settled::First(Some(0)), Settled::First(Some(1)), Settled::Second, Settled::Second]
+    )]
+    #[case::later_response_first_then_earlier_response(
+        &[Notice::Response(2), Notice::Response(1), Notice::Frame, Notice::Frame],
+        &[Settled::First(Some(1)), Settled::Superseded(Some(0)), Settled::Second, Settled::Second]
+    )]
+    #[case::later_response_first_then_earlier_frame(
+        &[Notice::Response(2), Notice::Frame, Notice::Response(1), Notice::Frame],
+        &[Settled::First(Some(1)), Settled::Superseded(Some(0)), Settled::Second, Settled::Second]
+    )]
+    #[case::failed_amend_then_frame(
+        &[Notice::Failure(1), Notice::Frame, Notice::Response(2)],
+        &[Settled::Forgotten(Some(0)), Settled::First(Some(1)), Settled::Second]
+    )]
+    #[case::frame_with_no_amend_outstanding(
+        &[
+            Notice::Response(1),
+            Notice::Frame,
+            Notice::Frame,
+            Notice::Response(2),
+            Notice::Frame,
+        ],
+        &[
+            Settled::First(Some(0)),
+            Settled::Second,
+            Settled::First(Some(1)),
+            Settled::Second,
+            Settled::First(None),
+        ]
+    )]
+    fn test_ws_amend_notices_confirm_each_amend_once(
+        #[case] notices: &[Notice],
+        #[case] expected: &[Settled],
+    ) {
+        let state = WsDispatchState::new();
+        let cid = ClientOrderId::new("O-AMEND-1");
+        let commands = [UUID4::new(), UUID4::new()];
+        let position = |command_id: Option<UUID4>| {
+            command_id.map(|command_id| commands.iter().position(|id| *id == command_id).unwrap())
+        };
+        state.register_identity(cid, make_identity());
+        assert!(state.record_ws_amend(cid, 1, commands[0], QUANTITY));
+        assert!(state.record_ws_amend(cid, 2, commands[1], QUANTITY));
+
+        let settled: Vec<Settled> = notices
+            .iter()
+            .map(|notice| {
+                let confirmation = match *notice {
+                    Notice::Response(req_id) => state.confirm_ws_amend_response(&cid, req_id),
+                    Notice::Failure(req_id) => {
+                        return Settled::Forgotten(position(state.forget_ws_amend(&cid, req_id)));
+                    }
+                    Notice::Frame => state.confirm_amended_frame(&cid),
+                };
+
+                match confirmation {
+                    AmendConfirmation::First(command_id) => Settled::First(position(command_id)),
+                    AmendConfirmation::Superseded(command_id, _) => {
+                        Settled::Superseded(position(Some(command_id)))
+                    }
+                    AmendConfirmation::Second => Settled::Second,
+                }
+            })
+            .collect();
+
+        assert_eq!(settled, expected);
+        assert!(!state.ws_amends.contains_key(&cid));
+    }
+
+    /// An amend's first notice is superseded in every term the responses to later amends of the
+    /// order confirmed first, and in no term of a later amend still unconfirmed.
+    #[rstest]
+    #[case::every_later_amend_confirmed(
+        &[3, 2, 1],
+        &[None, Some(TRIGGER_PRICE), Some(AmendTerms { price: true, ..TRIGGER_PRICE })]
+    )]
+    #[case::later_amend_unconfirmed(&[3, 1], &[None, Some(TRIGGER_PRICE)])]
+    fn test_ws_amend_superseded_in_the_terms_later_responses_confirmed(
+        #[case] responses: &[u64],
+        #[case] expected: &[Option<AmendTerms>],
+    ) {
+        let state = WsDispatchState::new();
+        let cid = ClientOrderId::new("O-AMEND-1");
+        let commands = [UUID4::new(), UUID4::new(), UUID4::new()];
+        let terms = [
+            QUANTITY,
+            AmendTerms {
+                price: true,
+                ..AmendTerms::default()
+            },
+            TRIGGER_PRICE,
+        ];
+        state.register_identity(cid, make_identity());
+
+        for ((req_id, command_id), terms) in [1, 2, 3].into_iter().zip(commands).zip(terms) {
+            assert!(state.record_ws_amend(cid, req_id, command_id, terms));
+        }
+
+        let confirmations: Vec<AmendConfirmation> = responses
+            .iter()
+            .map(|req_id| state.confirm_ws_amend_response(&cid, *req_id))
+            .collect();
+        let expected: Vec<AmendConfirmation> = responses
+            .iter()
+            .zip(expected)
+            .map(|(req_id, superseded)| {
+                let command_id = commands[usize::try_from(*req_id).unwrap() - 1];
+                superseded.map_or(AmendConfirmation::First(Some(command_id)), |terms| {
+                    AmendConfirmation::Superseded(command_id, terms)
+                })
+            })
+            .collect();
+        assert_eq!(confirmations, expected);
+    }
+
+    /// An amend of an order this client does not track is not recorded, so its frame and response
+    /// confirm on their own.
+    #[rstest]
+    fn test_record_ws_amend_skips_an_untracked_order() {
+        let state = WsDispatchState::new();
+        let cid = ClientOrderId::new("O-UNTRACKED-1");
+
+        assert!(!state.record_ws_amend(cid, 1, UUID4::new(), QUANTITY));
+        assert_eq!(
+            (
+                state.confirm_amended_frame(&cid),
+                state.confirm_ws_amend_response(&cid, 1)
+            ),
+            (
+                AmendConfirmation::First(None),
+                AmendConfirmation::First(None)
+            ),
+        );
+    }
+
+    /// Terminal cleanup and a reconnect forget the amends awaiting a notice, so a later frame
+    /// confirms on its own.
+    #[rstest]
+    #[case::terminal_cleanup(true)]
+    #[case::reconnect(false)]
+    fn test_ws_amends_end_with_their_order_or_connection(#[case] terminal: bool) {
+        let state = WsDispatchState::new();
+        let cid = ClientOrderId::new("O-AMEND-1");
+        state.register_identity(cid, make_identity());
+        assert!(state.record_ws_amend(cid, 1, UUID4::new(), QUANTITY));
+        assert!(state.record_ws_amend(cid, 2, UUID4::new(), QUANTITY));
+        assert!(matches!(
+            state.confirm_ws_amend_response(&cid, 1),
+            AmendConfirmation::First(Some(_))
+        ));
+
+        if terminal {
+            state.cleanup_terminal(&cid);
+        } else {
+            state.forget_ws_amends();
+        }
+
+        assert_eq!(
+            state.confirm_amended_frame(&cid),
+            AmendConfirmation::First(None)
+        );
+        assert!(!state.ws_amends.contains_key(&cid));
     }
 
     #[rstest]

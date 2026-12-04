@@ -17,7 +17,7 @@
 //!
 //! A single spot execution can carry both a status update (handled via the
 //! order event path) and a fill (when `exec_id` is present, handled via the
-//! fill path). Tracked orders emit typed events; external orders fall through
+//! fill path). Tracked orders emit typed events; untracked orders fall through
 //! to reports.
 
 use std::sync::Arc;
@@ -39,8 +39,8 @@ use rust_decimal::Decimal;
 use ustr::Ustr;
 
 use super::{
-    OrderIdentity, StartupReadFill, WsDispatchState, ensure_accepted_emitted,
-    fill_report_to_order_filled, resolve_client_order_id,
+    AmendConfirmation, AmendTerms, OrderIdentity, StartupReadFill, WsDispatchState,
+    ensure_accepted_emitted, fill_report_to_order_filled, resolve_client_order_id,
 };
 use crate::{
     common::lookup_instrument_in_snapshot,
@@ -90,6 +90,7 @@ pub fn execution(
         state.forget_order_symbol(&exec.order_id);
         state.forget_order_client_id(&exec.order_id);
         state.forget_spot_order_shape(&exec.order_id);
+        state.forget_venue_order_type(&exec.order_id);
     }
 }
 
@@ -122,6 +123,10 @@ fn execution_inner(
     account_id: AccountId,
     ts_init: UnixNanos,
 ) {
+    if let Some(order_type) = exec.order_type {
+        state.record_venue_order_type(&exec.order_id, order_type);
+    }
+
     // Resolve the trading symbol. Per Kraken's executions docs, follow-up
     // frames (`new`, `amended`, `restated`, `status`) carry only changed
     // fields and omit `symbol`. We cache the symbol from the first frame for
@@ -504,18 +509,26 @@ fn status_tracked(
     let trader_id = emitter.trader_id();
 
     // An open-orders snapshot states an order whole as `new`, with any terms that changed while
-    // the stream was down
+    // the stream was down, but a WebSocket amend sent since the snapshot's subscribe and confirmed
+    // by its response carries newer terms
     if exec_type == KrakenExecType::New && states_order_qty {
         if state.emitted_accepted.contains(&client_order_id) {
-            restate_tracked(
-                report,
-                client_order_id,
-                identity,
-                state,
-                emitter,
-                account_id,
-                ts_init,
-            );
+            if state.has_ws_amend_awaiting_frame(&client_order_id) {
+                log::warn!(
+                    "Not restating Kraken Spot order {client_order_id} from its snapshot entry: \
+                     a WebSocket amend its response confirmed carries newer terms"
+                );
+            } else {
+                restate_tracked(
+                    report,
+                    client_order_id,
+                    identity,
+                    state,
+                    emitter,
+                    account_id,
+                    ts_init,
+                );
+            }
         } else if state.in_startup_read()
             && matches!(
                 report.order_status,
@@ -529,26 +542,44 @@ fn status_tracked(
         }
     }
 
-    // Amended (user modify) and Restated (engine adjustment) both surface
-    // post-modify state. Refresh the tracked terms the frame states and emit
-    // OrderUpdated so the engine clears PendingUpdate.
+    // Amended (user modify) and Restated (engine adjustment) both surface post-modify state.
+    // After the startup read, an `amended` frame emits OrderUpdated unless its WebSocket amend's
+    // response confirmed the amend already, caused by the modify when one is recorded and
+    // withholding the terms a later amend's response confirmed; a `restated` frame emits with no
+    // cause. The frame's terms are tracked only once it confirms them.
     if matches!(
         exec_type,
         KrakenExecType::Amended | KrakenExecType::Restated
     ) && state.emitted_accepted.contains(&client_order_id)
     {
         // During the startup read the new terms go as a report, which the node applies in stream
-        // order with the order's fill reports
+        // order with the order's fill reports. No WebSocket amend is outstanding then:
+        // `modify_order` ends the read before it sends, and the teardown that precedes a later
+        // connect forgets the amends before that connect reopens the read.
         if state.in_startup_read() {
             restate_tracked_as_report(report, client_order_id, identity, state, emitter);
             return;
         }
 
-        if states_order_qty {
+        let (causation_id, superseded) = if exec_type == KrakenExecType::Amended {
+            match state.confirm_amended_frame(&client_order_id) {
+                AmendConfirmation::First(causation_id) => (causation_id, AmendTerms::default()),
+                AmendConfirmation::Superseded(command_id, terms) => (Some(command_id), terms),
+                AmendConfirmation::Second => {
+                    log::debug!(
+                        "Kraken Spot amended frame after its amend's response: {client_order_id}"
+                    );
+                    return;
+                }
+            }
+        } else {
+            (None, AmendTerms::default())
+        };
+
+        if states_order_qty && !superseded.quantity {
             state.update_identity_quantity(&client_order_id, report.quantity);
         }
-        state.record_sent_prices(client_order_id, report.price, report.trigger_price);
-        let updated = OrderUpdated::new(
+        let mut updated = OrderUpdated::new(
             trader_id,
             identity.strategy_id,
             identity.instrument_id,
@@ -565,6 +596,9 @@ fn status_tracked(
             None,
             false,
         );
+        updated.causation_id = causation_id;
+        superseded.withhold(&mut updated, identity.quantity);
+        state.record_sent_prices(client_order_id, updated.price, updated.trigger_price);
         emitter.send_order_event(OrderEventAny::Updated(updated));
         return;
     }
@@ -910,9 +944,10 @@ fn report_close_fill_gap(
     }
 }
 
-/// Sends a tracked fill to the engine: as a fill report while the startup read is open, or for an
-/// order restored at connect whose instrument's startup wallet read returned at or after the trade,
-/// so a position correction from that balance covers the trade, and as an `OrderFilled` otherwise.
+/// Sends a tracked fill to the engine: as a fill report while the startup read is open, or for a
+/// restored order, including one startup reconciliation imported, whose instrument's startup
+/// wallet read returned at or after the trade, so a position correction from that balance covers
+/// the trade, and as an `OrderFilled` otherwise.
 ///
 /// During the read, a restored order's fill whose frame states its cumulative filled quantity is
 /// recorded once sent, so the startup mass status can count it toward the order's row.
@@ -2106,6 +2141,152 @@ mod tests {
         assert_eq!(
             state.lookup_identity(&cid).unwrap().quantity,
             Quantity::from("2.0")
+        );
+    }
+
+    /// A restatement during the startup read takes the order's quantity, accepted and triggered
+    /// state and prices only once the engine's channel takes its report, so a restatement the
+    /// engine never receives leaves the order tracked as it was.
+    #[rstest]
+    #[case::sent(true)]
+    #[case::channel_closed(false)]
+    fn test_restatement_during_the_startup_read_commits_only_a_sent_report(
+        #[case] channel_open: bool,
+    ) {
+        let state = WsDispatchState::new();
+        let cid = ClientOrderId::new("O-RESTATED");
+        let identity = OrderIdentity {
+            strategy_id: StrategyId::new("S-001"),
+            instrument_id: InstrumentId::from("BTC/USDT.KRAKEN"),
+            order_side: OrderSide::Buy,
+            order_type: OrderType::StopLimit,
+            quantity: Quantity::from("1"),
+        };
+        state.register_identity(cid, identity.clone());
+        state.begin_startup_read();
+        let (emitter, _rx) = emitter(channel_open);
+        let restated = OrderStatusReport {
+            order_status: OrderStatus::Triggered,
+            quantity: Quantity::from("2"),
+            ..report(OrderType::StopLimit, Some("100"), Some("90"))
+        };
+
+        restate_tracked(
+            &restated,
+            cid,
+            &identity,
+            &state,
+            &emitter,
+            AccountId::from("KRAKEN-001"),
+            UnixNanos::default(),
+        );
+
+        let expected = if channel_open {
+            (
+                Quantity::from("2"),
+                true,
+                true,
+                Some(SentPrices {
+                    price: Some(Price::from("100")),
+                    trigger_price: Some(Price::from("90")),
+                }),
+            )
+        } else {
+            (Quantity::from("1"), false, false, None)
+        };
+        assert_eq!(
+            (
+                state.lookup_identity(&cid).unwrap().quantity,
+                state.is_triggered(&cid),
+                state.emitted_accepted.contains(&cid),
+                state.sent_prices(&cid),
+            ),
+            expected,
+        );
+    }
+
+    /// The `amended` frame of a WebSocket amend whose order a later amend's response confirmed
+    /// first keeps the later terms: it emits an `OrderUpdated` caused by the earlier modify that
+    /// states the later quantity and omits a price the later amend states, and dispatch keeps the
+    /// later quantity and price. Once the earlier amend's own response confirmed it too, the frame
+    /// is its second notice and changes nothing.
+    #[rstest]
+    #[case::quantity(true, false)]
+    #[case::price(false, false)]
+    #[case::second_notice_after_both_responses(true, true)]
+    fn test_amended_frame_of_an_amend_a_later_response_confirmed_keeps_the_later_terms(
+        #[case] resize: bool,
+        #[case] earlier_response: bool,
+    ) {
+        let (state, cid) = tracked_state(OrderType::Limit, Some((Some("26599.9"), None)));
+        let terms = AmendTerms {
+            quantity: resize,
+            price: !resize,
+            trigger_price: false,
+        };
+        let (earlier, later) = (UUID4::new(), UUID4::new());
+        assert!(state.record_ws_amend(cid, 1, earlier, terms));
+        assert!(state.record_ws_amend(cid, 2, later, terms));
+        assert_eq!(
+            state.confirm_ws_amend_response(&cid, 2),
+            AmendConfirmation::First(Some(later)),
+        );
+
+        // What the later amend's response takes
+        if resize {
+            state.update_identity_quantity(&cid, Quantity::from("2.0"));
+        } else {
+            state.record_sent_prices(cid, Some(Price::from("26700.0")), None);
+        }
+
+        if earlier_response {
+            assert_eq!(
+                state.confirm_ws_amend_response(&cid, 1),
+                AmendConfirmation::Superseded(earlier, terms),
+            );
+        }
+        let (emitter, mut rx) = emitter(true);
+        let mut frame = json!({
+            "order_id": VENUE_ORDER_ID,
+            "symbol": "BTC/USDT",
+            "exec_type": "amended",
+            "order_status": "new",
+            "timestamp": "2026-01-01T00:00:02.000000Z",
+        });
+
+        if resize {
+            frame["order_qty"] = json!(1.5);
+        } else {
+            frame["limit_price_type"] = json!("static");
+            frame["limit_price"] = json!(26600.0);
+        }
+
+        dispatch(&serde_json::from_value(frame).unwrap(), &state, &emitter);
+
+        let later_quantity = Quantity::from(if resize { "2.0" } else { "1.0" });
+        let later_price = Price::from(if resize { "26599.9" } else { "26700.0" });
+        let updates: Vec<(Option<UUID4>, Quantity, Option<Price>)> = drain(&mut rx)
+            .iter()
+            .map(|event| match event {
+                ExecutionEvent::Order(OrderEventAny::Updated(updated)) => {
+                    (updated.causation_id, updated.quantity, updated.price)
+                }
+                event => panic!("unexpected event {event:?}"),
+            })
+            .collect();
+        let expected = if earlier_response {
+            Vec::new()
+        } else {
+            vec![(Some(earlier), later_quantity, None)]
+        };
+        assert_eq!(updates, expected);
+        assert_eq!(
+            state.lookup_identity(&cid).unwrap().quantity,
+            later_quantity
+        );
+        assert_eq!(
+            state.sent_prices(&cid).and_then(|sent| sent.price),
+            Some(later_price),
         );
     }
 

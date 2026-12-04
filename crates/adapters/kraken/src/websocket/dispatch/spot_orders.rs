@@ -38,7 +38,7 @@ use nautilus_model::{
 use parking_lot::RwLock;
 use ustr::Ustr;
 
-use super::WsDispatchState;
+use super::{AmendConfirmation, AmendTerms, WsDispatchState};
 use crate::{
     common::{
         enums::KrakenOrderType,
@@ -202,11 +202,12 @@ impl OrderRequestState {
                 req_id: None,
             },
             identity,
+            None,
             ts_now_ns,
         )
     }
 
-    /// Sends an `amend_order` request over the WebSocket transport.
+    /// Sends an `amend_order` request for the `command_id` modify over the WebSocket transport.
     ///
     /// # Errors
     ///
@@ -215,6 +216,7 @@ impl OrderRequestState {
         self: &Arc<Self>,
         params: KrakenWsAmendOrderParams,
         identity: PendingRequest,
+        command_id: UUID4,
         ts_now_ns: u64,
     ) -> anyhow::Result<u64> {
         self.send(
@@ -224,6 +226,7 @@ impl OrderRequestState {
                 req_id: None,
             },
             identity,
+            Some(command_id),
             ts_now_ns,
         )
     }
@@ -246,6 +249,7 @@ impl OrderRequestState {
                 req_id: None,
             },
             identity,
+            None,
             ts_now_ns,
         )
     }
@@ -278,6 +282,7 @@ impl OrderRequestState {
                 req_id: None,
             },
             identity,
+            None,
             ts_now_ns,
         )
     }
@@ -286,6 +291,7 @@ impl OrderRequestState {
         self: &Arc<Self>,
         mut envelope: KrakenWsRequest,
         mut identity: PendingRequest,
+        amend_command_id: Option<UUID4>,
         ts_now_ns: u64,
     ) -> anyhow::Result<u64> {
         let req_id = self.next_req_id();
@@ -301,10 +307,27 @@ impl OrderRequestState {
             .cmd_tx()
             .ok_or_else(|| anyhow::anyhow!("WS handler command sender unavailable"))?;
 
+        // Recorded before the request goes out, so either notice finds the amend
+        let recorded_amend = amend_command_id.and_then(|command_id| {
+            let client_order_id = identity.client_order_ids.first().copied()?;
+            let terms = AmendTerms {
+                quantity: identity.new_quantity.is_some(),
+                price: identity.new_price.is_some(),
+                trigger_price: identity.new_trigger_price.is_some(),
+            };
+            self.dispatch_state
+                .record_ws_amend(client_order_id, req_id, command_id, terms)
+                .then_some(client_order_id)
+        });
         self.pending.insert(req_id, identity);
 
         if let Err(e) = cmd_tx.send(SpotHandlerCommand::SendOrderRequest { req_id, payload }) {
             self.pending.remove(&req_id);
+
+            if let Some(client_order_id) = recorded_amend {
+                self.dispatch_state
+                    .forget_ws_amend(&client_order_id, req_id);
+            }
             anyhow::bail!("handler command channel closed: {e}");
         }
 
@@ -398,10 +421,10 @@ impl OrderRequestState {
                 self.handle_submit_response(&pending, response, ts_event_ns);
             }
             (PendingOperation::Amend, true) => {
-                self.emit_order_updated(&pending, response, ts_event_ns);
+                self.emit_order_updated(req_id, &pending, response, ts_event_ns);
             }
             (PendingOperation::Amend, false) => {
-                self.emit_order_modify_rejected(&pending, response, ts_event_ns);
+                self.emit_order_modify_rejected(req_id, &pending, response, ts_event_ns);
             }
             (PendingOperation::Cancel, true) => {
                 log::debug!(
@@ -613,6 +636,7 @@ impl OrderRequestState {
 
     fn emit_order_updated(
         &self,
+        req_id: u64,
         pending: &PendingRequest,
         response: &KrakenWsOrderResponse,
         ts_event_ns: u64,
@@ -649,18 +673,28 @@ impl OrderRequestState {
         let venue_order_id =
             venue_order_id.or_else(|| pending.venue_order_ids.first().copied().flatten());
 
+        let (causation_id, superseded) = match self
+            .dispatch_state
+            .confirm_ws_amend_response(&client_order_id, req_id)
+        {
+            AmendConfirmation::First(causation_id) => (causation_id, AmendTerms::default()),
+            AmendConfirmation::Superseded(command_id, terms) => (Some(command_id), terms),
+            AmendConfirmation::Second => {
+                log::debug!(
+                    "Kraken WS amend_order response after its amended frame req_id={req_id} \
+                     client_order_id={client_order_id}",
+                );
+                return;
+            }
+        };
+
         let quantity = pending.new_quantity.unwrap_or(identity.quantity);
-        if pending.new_quantity.is_some() {
+        if pending.new_quantity.is_some() && !superseded.quantity {
             self.dispatch_state
                 .update_identity_quantity(&client_order_id, quantity);
         }
-        self.dispatch_state.record_sent_prices(
-            client_order_id,
-            pending.new_price,
-            pending.new_trigger_price,
-        );
 
-        let event = OrderUpdated::new(
+        let mut event = OrderUpdated::new(
             self.trader_id,
             identity.strategy_id,
             identity.instrument_id,
@@ -677,12 +711,17 @@ impl OrderRequestState {
             None,
             false,
         );
+        event.causation_id = causation_id;
+        superseded.withhold(&mut event, identity.quantity);
+        self.dispatch_state
+            .record_sent_prices(client_order_id, event.price, event.trigger_price);
 
         self.emitter.send_order_event(OrderEventAny::Updated(event));
     }
 
     fn emit_order_modify_rejected(
         &self,
+        req_id: u64,
         pending: &PendingRequest,
         response: &KrakenWsOrderResponse,
         ts_event_ns: u64,
@@ -691,6 +730,9 @@ impl OrderRequestState {
             log::error!("Kraken WS amend_order rejection without client_order_id");
             return;
         };
+        let causation_id = self
+            .dispatch_state
+            .forget_ws_amend(&client_order_id, req_id);
         let Some(identity) = self.dispatch_state.lookup_identity(&client_order_id) else {
             log::debug!(
                 "Kraken WS amend_order rejection for untracked order client_order_id={client_order_id}",
@@ -704,7 +746,7 @@ impl OrderRequestState {
             .filter(|s| !s.is_empty())
             .unwrap_or("UNKNOWN");
 
-        let event = OrderModifyRejected::new(
+        let mut event = OrderModifyRejected::new(
             self.trader_id,
             identity.strategy_id,
             identity.instrument_id,
@@ -717,6 +759,7 @@ impl OrderRequestState {
             venue_order_id,
             Some(self.account_id),
         );
+        event.causation_id = causation_id;
 
         self.emitter
             .send_order_event(OrderEventAny::ModifyRejected(event));
@@ -1317,7 +1360,9 @@ mod tests {
             new_price: None,
             new_trigger_price: None,
         };
-        let _ = state.amend(params, identity, 1).expect("amend ok");
+        let _ = state
+            .amend(params, identity, UUID4::new(), 1)
+            .expect("amend ok");
         let cmd = rx.try_recv().unwrap();
         if let SpotHandlerCommand::SendOrderRequest { payload, .. } = cmd {
             assert!(payload.expose_secret().contains("\"amend_order\""));
@@ -1823,6 +1868,272 @@ mod tests {
             }
             other => panic!("expected Updated, was {other:?}"),
         }
+    }
+
+    /// The response to a recorded amend confirms it, caused by its command and moving the tracked
+    /// quantity, unless the amend's frame confirmed it first, when it emits nothing and leaves the
+    /// quantity to the frame.
+    #[rstest]
+    #[case::response_first(false, Some(Quantity::from("0.005")), "0.005")]
+    #[case::frame_first(true, None, "0.001")]
+    fn test_handle_response_amend_confirms_a_recorded_amend_once(
+        #[case] frame_first: bool,
+        #[case] expected_update: Option<Quantity>,
+        #[case] expected_identity_quantity: &str,
+    ) {
+        let mut harness = make_harness(60_000);
+        let cl_ord_id = ClientOrderId::from(CLIENT_ORDER_ID);
+        let command_id = UUID4::new();
+        register_default_identity(&harness.dispatch_state, cl_ord_id);
+        let req_id = 14;
+        let terms = AmendTerms {
+            quantity: true,
+            ..AmendTerms::default()
+        };
+        assert!(
+            harness
+                .dispatch_state
+                .record_ws_amend(cl_ord_id, req_id, command_id, terms)
+        );
+        harness.state.pending.insert(
+            req_id,
+            PendingRequest {
+                operation: PendingOperation::Amend,
+                client_order_ids: vec![cl_ord_id],
+                venue_order_ids: vec![Some(VenueOrderId::from(VENUE_ORDER_ID))],
+                ts_sent_ns: 0,
+                new_quantity: Some(Quantity::from("0.005")),
+                new_price: None,
+                new_trigger_price: None,
+            },
+        );
+
+        if frame_first {
+            assert_eq!(
+                harness.dispatch_state.confirm_amended_frame(&cl_ord_id),
+                AmendConfirmation::First(Some(command_id)),
+            );
+        }
+        let response = make_response(
+            KrakenWsMethod::AmendOrder,
+            true,
+            req_id,
+            Some(VENUE_ORDER_ID),
+            None,
+        );
+        harness.state.handle_response(&response, 3_000);
+
+        let update = match harness.event_rx.try_recv() {
+            Ok(ExecutionEvent::Order(OrderEventAny::Updated(event))) => {
+                assert_eq!(event.causation_id, Some(command_id));
+                Some(event.quantity)
+            }
+            Ok(event) => panic!("expected Updated, was {event:?}"),
+            Err(_) => None,
+        };
+        let identity_quantity = harness
+            .dispatch_state
+            .lookup_identity(&cl_ord_id)
+            .unwrap()
+            .quantity;
+        assert_eq!(
+            (update, identity_quantity),
+            (expected_update, Quantity::from(expected_identity_quantity)),
+        );
+    }
+
+    /// The response to an amend that a later amend's response confirmed first withholds the terms
+    /// the later amend states, which are newer, and applies the others, so the engine, the tracked
+    /// quantity and the prices dispatch holds as sent end on Kraken's terms. Each amend states a
+    /// quantity, limit and trigger written as `quantity/price/trigger`, with `-` for a term it
+    /// leaves.
+    #[rstest]
+    #[case::same_quantity("0.002/-/-", "0.003/-/-", ("0.003", None, None), (None, None))]
+    #[case::other_terms(
+        "-/101.00/90.00",
+        "0.003/-/-",
+        ("0.003", Some("101.00"), Some("90.00")),
+        (Some("101.00"), Some("90.00"))
+    )]
+    #[case::later_price(
+        "0.002/101.00/-",
+        "-/102.00/-",
+        ("0.002", None, None),
+        (Some("102.00"), None)
+    )]
+    #[case::later_trigger(
+        "-/101.00/90.00",
+        "-/-/95.00",
+        ("0.001", Some("101.00"), None),
+        (Some("101.00"), Some("95.00"))
+    )]
+    fn test_handle_response_amend_after_a_later_amend_withholds_its_terms(
+        #[case] earlier: &str,
+        #[case] later: &str,
+        #[case] expected: (&str, Option<&str>, Option<&str>),
+        #[case] expected_sent: (Option<&str>, Option<&str>),
+    ) {
+        let mut harness = make_harness(60_000);
+        let cl_ord_id = ClientOrderId::from(CLIENT_ORDER_ID);
+        register_default_identity(&harness.dispatch_state, cl_ord_id);
+        let amend = |terms: &str, command_id: UUID4| {
+            let terms: Vec<Option<&str>> = terms
+                .split('/')
+                .map(|term| (term != "-").then_some(term))
+                .collect();
+            let params = KrakenWsAmendOrderParams {
+                order_id: Some(VENUE_ORDER_ID.to_string()),
+                cl_ord_id: None,
+                order_qty: terms[0].map(|term| term.parse().unwrap()),
+                limit_price: terms[1].map(|term| term.parse().unwrap()),
+                trigger_price: terms[2].map(|term| term.parse().unwrap()),
+                token: SecretString::from("TKN"),
+            };
+            let pending = PendingRequest {
+                operation: PendingOperation::Amend,
+                client_order_ids: vec![cl_ord_id],
+                venue_order_ids: vec![Some(VenueOrderId::from(VENUE_ORDER_ID))],
+                ts_sent_ns: 0,
+                new_quantity: terms[0].map(Quantity::from),
+                new_price: terms[1].map(Price::from),
+                new_trigger_price: terms[2].map(Price::from),
+            };
+            harness.state.amend(params, pending, command_id, 1).unwrap()
+        };
+        let earlier_command = UUID4::new();
+        let earlier_req_id = amend(earlier, earlier_command);
+        let later_req_id = amend(later, UUID4::new());
+        let respond = |req_id| {
+            make_response(
+                KrakenWsMethod::AmendOrder,
+                true,
+                req_id,
+                Some(VENUE_ORDER_ID),
+                None,
+            )
+        };
+
+        harness.state.handle_response(&respond(later_req_id), 3_000);
+        harness.recv_event();
+        harness
+            .state
+            .handle_response(&respond(earlier_req_id), 3_001);
+
+        let OrderEventAny::Updated(updated) = harness.recv_event() else {
+            panic!("expected Updated");
+        };
+        let identity_quantity = harness
+            .dispatch_state
+            .lookup_identity(&cl_ord_id)
+            .unwrap()
+            .quantity;
+        assert_eq!(
+            (
+                updated.causation_id,
+                updated.quantity,
+                updated.price,
+                updated.trigger_price,
+                identity_quantity,
+            ),
+            (
+                Some(earlier_command),
+                Quantity::from(expected.0),
+                expected.1.map(Price::from),
+                expected.2.map(Price::from),
+                Quantity::from(expected.0),
+            ),
+        );
+        let sent = harness
+            .dispatch_state
+            .sent_prices(&cl_ord_id)
+            .unwrap_or_default();
+        assert_eq!(
+            (sent.price, sent.trigger_price),
+            (
+                expected_sent.0.map(Price::from),
+                expected_sent.1.map(Price::from),
+            ),
+        );
+    }
+
+    /// A failed response to a recorded amend rejects the modify that sent it, and forgets the
+    /// amend, so the order's next frame confirms on its own.
+    #[rstest]
+    fn test_handle_response_amend_failure_rejects_the_recorded_command() {
+        let mut harness = make_harness(60_000);
+        let cl_ord_id = ClientOrderId::from(CLIENT_ORDER_ID);
+        let command_id = UUID4::new();
+        register_default_identity(&harness.dispatch_state, cl_ord_id);
+        let req_id = 15;
+        assert!(harness.dispatch_state.record_ws_amend(
+            cl_ord_id,
+            req_id,
+            command_id,
+            AmendTerms::default()
+        ));
+        harness
+            .state
+            .pending
+            .insert(req_id, make_identity(PendingOperation::Amend));
+
+        let response = make_response(
+            KrakenWsMethod::AmendOrder,
+            false,
+            req_id,
+            None,
+            Some("EOrder:Invalid order"),
+        );
+        harness.state.handle_response(&response, 4_000);
+
+        match harness.recv_event() {
+            OrderEventAny::ModifyRejected(e) => {
+                assert_eq!(
+                    (e.client_order_id, e.causation_id),
+                    (cl_ord_id, Some(command_id))
+                );
+            }
+            other => panic!("expected ModifyRejected, was {other:?}"),
+        }
+        assert_eq!(
+            harness.dispatch_state.confirm_amended_frame(&cl_ord_id),
+            AmendConfirmation::First(None),
+        );
+    }
+
+    /// An amend of a tracked order is recorded once it is sent, and forgotten when the handler
+    /// cannot take it.
+    #[rstest]
+    #[case::sent(true)]
+    #[case::not_sent(false)]
+    fn test_amend_records_a_tracked_order_amend_only_once_sent(#[case] sent: bool) {
+        let harness = make_harness(60_000);
+        let cl_ord_id = ClientOrderId::from(CLIENT_ORDER_ID);
+        let command_id = UUID4::new();
+        register_default_identity(&harness.dispatch_state, cl_ord_id);
+
+        if !sent {
+            drop(harness.cmd_rx);
+        }
+        let params = KrakenWsAmendOrderParams {
+            order_id: Some(VENUE_ORDER_ID.to_string()),
+            cl_ord_id: None,
+            order_qty: Some(dec!(0.005)),
+            limit_price: None,
+            trigger_price: None,
+            token: SecretString::from("TKN"),
+        };
+        let result = harness.state.amend(
+            params,
+            make_identity(PendingOperation::Amend),
+            command_id,
+            1,
+        );
+
+        assert_eq!(result.is_ok(), sent);
+        assert_eq!(
+            harness.dispatch_state.confirm_amended_frame(&cl_ord_id),
+            AmendConfirmation::First(sent.then_some(command_id)),
+        );
     }
 
     #[rstest]
